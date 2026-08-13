@@ -21,8 +21,13 @@
 %    by trial duration, matching the response used by RF_analysis.m.
 % 6. Compute RF maps and Gaussian fits with the same functions currently used
 %    by RF_analysis.m.
-% 7. Save site_rf_results.mat plus depth-sorted RF maps and R2-filtered 3-D
-%    center/ellipse plots. Both 3-D plots are saved as PNG and FIG.
+% 7. Ask the user how many continuous depth regions are expected. Estimate
+%    exactly that many regions with multivariable piecewise-linear fitting,
+%    then interactively accept, adjust, or restore the program boundaries.
+% 8. Ask the user to name the regions from small to large depth, assign every
+%    finite-depth site to one region, and save the segmentation evidence.
+% 9. Save site_rf_results.mat, an all-site depth-sorted 2-D RF map, and one
+%    two-panel 3-D area figure (centers and 95% RF ellipses) as PNG and FIG.
 %
 % Main output fields
 % ------------------
@@ -42,6 +47,9 @@
 % site_rf.fit.size               site x 2 full 95% RF width
 % site_rf.fit.rsquare
 % site_rf.fit.params             [amp, x0, y0, sx, sy, offset]
+% site_rf.site_area_id           numeric area index; small to large depth
+% site_rf.site_area_name         area name for every finite-depth site
+% site_rf.area_segmentation      final boundaries, ranges, names, evidence
 % site_rf.plot.depth_desc_order
 % site_rf.plot.RF_R2_threshold
 %
@@ -87,9 +95,19 @@ deadtime_samples = 52;
 threshold_pre_time_s = 2;
 threshold_batch_time_s = 0.5;
 
-% Only sites with fit R2 >= this value are shown in the two 3-D plots.
-% All sites and all fits remain saved in site_rf_results.mat.
+% Sites with fit R2 >= this value are shown in the two-panel 3-D figure and
+% are eligible for automatic boundary estimation. All sites/fits remain saved.
 RF_R2_threshold = 0.5;
+
+% Automatic area-boundary settings. The number of regions is entered later
+% in the Command Window and is always obeyed exactly.
+min_region_depth_um = 200;
+min_valid_depths_per_region = 3;
+
+% Relative contributions to automatic boundary estimation. X/Y share the
+% center weight equally; log(X size)/log(Y size) share the size weight equally.
+boundary_center_weight = 1;
+boundary_size_weight = 1;
 
 % TPrime settings. The executable is needed only when a mapped-marker output
 % has not already been generated for a probe.
@@ -122,6 +140,8 @@ fprintf('event file   : %s\n', event_file);
 fprintf('stiminfo file: %s\n', stiminfo_file);
 fprintf('RF stim tag  : %s\n', rf_stim_tag);
 fprintf('RF R2 cutoff : %.6g\n', RF_R2_threshold);
+fprintf('Min area width: %.6g um\n', min_region_depth_um);
+fprintf('Min valid depths/area: %d\n', min_valid_depths_per_region);
 
 
 %% ----------------------- Basic checks -----------------------
@@ -159,6 +179,26 @@ end
 
 if ~isscalar(RF_R2_threshold) || ~isfinite(RF_R2_threshold)
     error('RF_R2_threshold must be one finite scalar.');
+end
+
+if ~isscalar(min_region_depth_um) || ~isfinite(min_region_depth_um) || ...
+        min_region_depth_um < 0
+    error('min_region_depth_um must be one finite nonnegative scalar.');
+end
+
+if ~isscalar(min_valid_depths_per_region) || ...
+        min_valid_depths_per_region < 2 || ...
+        min_valid_depths_per_region ~= round(min_valid_depths_per_region)
+    error('min_valid_depths_per_region must be an integer >= 2.');
+end
+
+if ~isscalar(boundary_center_weight) || ...
+        ~isfinite(boundary_center_weight) || boundary_center_weight < 0 || ...
+        ~isscalar(boundary_size_weight) || ...
+        ~isfinite(boundary_size_weight) || boundary_size_weight < 0 || ...
+        (boundary_center_weight == 0 && boundary_size_weight == 0)
+    error(['Boundary weights must be finite nonnegative scalars and at ' ...
+        'least one weight must be positive.']);
 end
 
 
@@ -311,11 +351,9 @@ for ip = 1:numel(probes)
     ap_meta_file = [ap_bin_file(1:end-3) 'meta'];
 
     out_mat = fullfile(probe_folder, 'site_rf_results.mat');
-    out_map_png = fullfile(probe_folder, 'site_rf_map_depth_desc.png');
-    out_center_png = fullfile(probe_folder, 'site_rf_center_depth_3d.png');
-    out_center_fig = fullfile(probe_folder, 'site_rf_center_depth_3d.fig');
-    out_ellipse_png = fullfile(probe_folder, 'site_rf_ellipse_depth_3d.png');
-    out_ellipse_fig = fullfile(probe_folder, 'site_rf_ellipse_depth_3d.fig');
+    out_map_png = fullfile(probe_folder, 'all_site_rf_map_depth_desc.png');
+    out_area_png = fullfile(probe_folder, 'site_rf_area_depth_3d.png');
+    out_area_fig = fullfile(probe_folder, 'site_rf_area_depth_3d.fig');
 
     fprintf('\n============================================================\n');
     fprintf('Processing probe %d\n', thisProbe);
@@ -462,10 +500,9 @@ for ip = 1:numel(probes)
     site_rf.plot = struct();
     site_rf.plot.depth_desc_order = get_depth_desc_order(site_depth_um, site_ids);
     site_rf.plot.RF_R2_threshold = RF_R2_threshold;
-    site_rf.plot.center_depth_png = out_center_png;
-    site_rf.plot.center_depth_fig = out_center_fig;
-    site_rf.plot.ellipse_depth_png = out_ellipse_png;
-    site_rf.plot.ellipse_depth_fig = out_ellipse_fig;
+    site_rf.plot.all_site_rf_map_depth_desc_png = out_map_png;
+    site_rf.plot.area_depth_3d_png = out_area_png;
+    site_rf.plot.area_depth_3d_fig = out_area_fig;
     site_rf.threshold_factor = threshold_factor;
     site_rf.deadtime_samples = deadtime_samples;
     site_rf.threshold_pre_time_s = threshold_pre_time_s;
@@ -476,21 +513,31 @@ for ip = 1:numel(probes)
     site_rf.source_ap_meta = ap_meta_file;
     site_rf.tprime_marker_file = tprime_out_txt;
 
-    save(out_mat, 'site_rf');
+    %% ---- Interactively estimate, confirm, and name depth regions ----
 
+    [area_segmentation, site_area_id, site_area_name, final_area_fig] = ...
+        interactively_segment_site_rf_areas( ...
+        site_rf, RF_R2_threshold, min_region_depth_um, ...
+        min_valid_depths_per_region, boundary_center_weight, ...
+        boundary_size_weight);
+
+    site_rf.area_segmentation = area_segmentation;
+    site_rf.site_area_id = site_area_id;
+    site_rf.site_area_name = site_area_name;
+
+    save(out_mat, 'site_rf');
     plot_rf_map_depth_desc(site_rf, out_map_png);
-    plot_rf_center_depth_3d( ...
-        site_rf, RF_R2_threshold, out_center_png, out_center_fig);
-    plot_rf_ellipse_depth_3d( ...
-        site_rf, RF_R2_threshold, out_ellipse_png, out_ellipse_fig);
+
+    print(final_area_fig, out_area_png, '-dpng', '-r300');
+    set(final_area_fig, 'Visible', 'on');
+    savefig(final_area_fig, out_area_fig);
+    close(final_area_fig);
 
     fprintf('Saved:\n');
     fprintf('  %s\n', out_mat);
     fprintf('  %s\n', out_map_png);
-    fprintf('  %s\n', out_center_png);
-    fprintf('  %s\n', out_center_fig);
-    fprintf('  %s\n', out_ellipse_png);
-    fprintf('  %s\n', out_ellipse_fig);
+    fprintf('  %s\n', out_area_png);
+    fprintf('  %s\n', out_area_fig);
 
     close all;
 end
@@ -1827,128 +1874,866 @@ order = [finite_order; nan_order];
 end
 
 
-function plot_rf_center_depth_3d(site_rf, r2_threshold, png_file, fig_file)
-% Plot only fitted RF centers passing the selected R2 cutoff.
-% X/Y are visual-field RF centers; Z is recording-site depth in um.
+function [area_segmentation, site_area_id, site_area_name, final_fig] = ...
+        interactively_segment_site_rf_areas(site_rf, r2_threshold, ...
+        min_region_depth_um, min_valid_depths_per_region, ...
+        center_weight, size_weight)
+% Display the two RF views first, then obtain K and interactively confirm
+% exactly K continuous depth regions. Only the final boundaries are returned.
 
-r2 = site_rf.fit.rsquare(:);
-center = site_rf.fit.center;
-depth = site_rf.site_depth_um(:);
+all_depth = double(site_rf.site_depth_um(:));
+finite_depth = all_depth(isfinite(all_depth));
+if isempty(finite_depth)
+    error('No finite recording-site depths are available for area segmentation.');
+end
 
-good = isfinite(r2) & r2 >= r2_threshold & ...
-    all(isfinite(center), 2) & isfinite(depth);
+depth_min = min(finite_depth);
+depth_max = max(finite_depth);
+features = prepare_area_boundary_features(site_rf, r2_threshold);
 
-fig = figure('Visible', 'off', 'Color', 'w', ...
-    'Position', [100 100 900 760]);
-ax = axes('Parent', fig);
+preview_title = sprintf([ ...
+    'Probe %d: inspect RF pattern, then enter number of regions in Command Window'], ...
+    site_rf.probe_idx);
+current_fig = plot_site_rf_area_depth_3d( ...
+    site_rf, r2_threshold, [], {}, preview_title);
+drawnow;
 
-if ~any(good)
-    plot_empty_rf_3d_axes(ax, r2_threshold);
+fprintf('\n============================================================\n');
+fprintf('Interactive area segmentation for probe %d\n', site_rf.probe_idx);
+fprintf('The visible two-panel figure has no boundaries yet.\n');
+fprintf('Left: RF centers. Right: 95%% RF ellipses.\n');
+fprintf('Both panels use RF R2 >= %.6g.\n', r2_threshold);
+fprintf('%d sites at %d unique depths are eligible for boundary estimation.\n', ...
+    sum(features.good_site_mask), numel(features.depth_um));
+fprintf('============================================================\n');
+
+n_regions = prompt_positive_integer( ...
+    'After inspecting the figure, enter the expected number of depth regions: ');
+
+if n_regions == 1
+    final_boundaries = zeros(1, 0);
+    boundary_is_program_defined = true;
 else
-    scatter3(ax, center(good,1), center(good,2), depth(good), ...
-        42, r2(good), 'filled', 'MarkerEdgeColor', [0.15 0.15 0.15]);
-    colormap(ax, parula(256));
-    caxis(ax, get_color_limits(r2(good)));
-    cb = colorbar(ax);
-    cb.Label.String = 'Gaussian fit R^2';
+    automatic_boundaries = estimate_area_boundaries_dp( ...
+        features, depth_min, depth_max, n_regions, ...
+        min_region_depth_um, min_valid_depths_per_region, ...
+        center_weight, size_weight);
 
-    xlabel(ax, 'RF x center');
-    ylabel(ax, 'RF y center');
-    zlabel(ax, 'Depth from probe tip (um)');
-    title(ax, sprintf('Recording-site RF centers, R^2 >= %.3g (n=%d)', ...
-        r2_threshold, sum(good)));
-    grid(ax, 'on');
-    box(ax, 'on');
-    axis(ax, 'tight');
-    set_rf_depth_aspect(ax);
-    view(ax, 42, 25);
+    final_boundaries = automatic_boundaries;
+    boundary_is_program_defined = true;
+    placeholder_names = make_placeholder_region_names(n_regions);
+
+    if isgraphics(current_fig)
+        close(current_fig);
+    end
+    current_fig = [];
+
+    while true
+        if isgraphics(current_fig)
+            close(current_fig);
+        end
+
+        current_fig = plot_site_rf_area_depth_3d( ...
+            site_rf, r2_threshold, final_boundaries, placeholder_names, ...
+            sprintf('Probe %d: proposed depth-region boundaries', site_rf.probe_idx));
+        drawnow;
+
+        fprintf('\nCurrent boundaries from small to large depth (um):\n  %s\n', ...
+            mat2str(final_boundaries, 10));
+        fprintf('  1 = Accept the currently displayed boundaries\n');
+        fprintf('  2 = Enter manually adjusted boundaries\n');
+        fprintf('  3 = Restore the program boundaries and finish adjustment\n');
+        choice = prompt_menu_choice('Choose 1, 2, or 3: ', [1 2 3]);
+
+        if choice == 1
+            break;
+        elseif choice == 2
+            final_boundaries = prompt_manual_boundaries( ...
+                n_regions, depth_min, depth_max, min_region_depth_um);
+            boundary_is_program_defined = false;
+        else
+            final_boundaries = automatic_boundaries;
+            boundary_is_program_defined = true;
+
+            if isgraphics(current_fig)
+                close(current_fig);
+            end
+            current_fig = plot_site_rf_area_depth_3d( ...
+                site_rf, r2_threshold, final_boundaries, placeholder_names, ...
+                sprintf('Probe %d: restored program boundaries', site_rf.probe_idx));
+            drawnow;
+            break;
+        end
+    end
 end
 
-print(fig, png_file, '-dpng', '-r300');
-set(fig, 'Visible', 'on');
-savefig(fig, fig_file);
+region_depth_ranges_um = make_region_depth_ranges( ...
+    depth_min, depth_max, final_boundaries);
+region_names = prompt_region_names(region_depth_ranges_um);
 
-close(fig);
+[site_area_id, site_area_name] = assign_sites_to_regions( ...
+    all_depth, final_boundaries, region_names);
+
+boundary_evidence = compute_boundary_evidence( ...
+    features, final_boundaries, depth_min, depth_max, ...
+    center_weight, size_weight);
+
+area_segmentation = struct();
+area_segmentation.n_regions = n_regions;
+area_segmentation.boundaries_um = final_boundaries(:)';
+area_segmentation.boundary_is_program_defined = ...
+    logical(boundary_is_program_defined);
+area_segmentation.region_names = region_names(:);
+area_segmentation.region_depth_ranges_um = region_depth_ranges_um;
+area_segmentation.site_assignment_rule = ...
+    '[lower, upper), final region includes maximum; boundary site goes deeper';
+area_segmentation.boundary_evidence = boundary_evidence;
+area_segmentation.n_sites_by_region = accumarray( ...
+    site_area_id(isfinite(site_area_id)), 1, [n_regions 1], @sum, 0);
+area_segmentation.parameters = struct();
+area_segmentation.parameters.RF_R2_threshold = r2_threshold;
+area_segmentation.parameters.min_region_depth_um = min_region_depth_um;
+area_segmentation.parameters.min_valid_depths_per_region = ...
+    min_valid_depths_per_region;
+area_segmentation.parameters.boundary_center_weight = center_weight;
+area_segmentation.parameters.boundary_size_weight = size_weight;
+area_segmentation.parameters.boundary_model = ...
+    'piecewise linear robust-z [x center, y center, log x size, log y size]';
+area_segmentation.parameters.same_depth_summary = 'median';
+
+if isgraphics(current_fig)
+    close(current_fig);
+end
+
+final_fig = plot_site_rf_area_depth_3d( ...
+    site_rf, r2_threshold, final_boundaries, region_names, ...
+    sprintf('Probe %d: final named depth regions', site_rf.probe_idx));
+drawnow;
+
+fprintf('\nFinal region assignment for probe %d:\n', site_rf.probe_idx);
+for k = 1:n_regions
+    fprintf('  Region %d: %.10g to %.10g um -> %s (%d sites)\n', ...
+        k, region_depth_ranges_um(k,1), region_depth_ranges_um(k,2), ...
+        region_names{k}, area_segmentation.n_sites_by_region(k));
+end
+fprintf('Final boundaries were %s.\n', ...
+    choose_text(boundary_is_program_defined, ...
+    'defined by the program', 'manually adjusted'));
 end
 
 
-function plot_rf_ellipse_depth_3d(site_rf, r2_threshold, png_file, fig_file)
-% Plot the 95% RF ellipse for every fitted site passing the R2 cutoff.
-% fit.size contains full x/y widths, so ellipse semi-axes are size/2.
+function features = prepare_area_boundary_features(site_rf, r2_threshold)
+% Aggregate eligible sites at each unique depth and robustly standardize the
+% four boundary features. Size is modeled in log space.
 
-r2 = site_rf.fit.rsquare(:);
-center = site_rf.fit.center;
-rf_size = site_rf.fit.size;
-depth = site_rf.site_depth_um(:);
+r2 = double(site_rf.fit.rsquare(:));
+center = double(site_rf.fit.center);
+rf_size = double(site_rf.fit.size);
+depth = double(site_rf.site_depth_um(:));
 
-good = isfinite(r2) & r2 >= r2_threshold & ...
+good = isfinite(r2) & r2 >= r2_threshold & isfinite(depth) & ...
     all(isfinite(center), 2) & all(isfinite(rf_size), 2) & ...
-    all(rf_size > 0, 2) & isfinite(depth);
+    all(rf_size > 0, 2);
 
-fig = figure('Visible', 'off', 'Color', 'w', ...
-    'Position', [100 100 900 760]);
-ax = axes('Parent', fig);
+features = struct();
+features.good_site_mask = good;
+features.feature_names = {'x_center', 'y_center', 'x_size', 'y_size'};
+features.model_feature_names = ...
+    {'x_center', 'y_center', 'log_x_size', 'log_y_size'};
 
 if ~any(good)
-    plot_empty_rf_3d_axes(ax, r2_threshold);
-else
-    hold(ax, 'on');
+    features.depth_um = zeros(0, 1);
+    features.raw = zeros(0, 4);
+    features.model = zeros(0, 4);
+    features.model_robust_z = zeros(0, 4);
+    features.n_sites_per_depth = zeros(0, 1);
+    features.robust_center = nan(1, 4);
+    features.robust_scale = nan(1, 4);
+    return;
+end
 
-    cmap = parula(256);
-    color_limits = get_color_limits(r2(good));
-    theta = linspace(0, 2*pi, 121);
-    good_idx = find(good);
+[unique_depth, ~, depth_group] = unique(depth(good), 'sorted');
+nDepth = numel(unique_depth);
+raw = nan(nDepth, 4);
+model = nan(nDepth, 4);
+n_sites_per_depth = zeros(nDepth, 1);
 
-    for ii = 1:numel(good_idx)
-        s = good_idx(ii);
-        semi_x = rf_size(s,1) / 2;
-        semi_y = rf_size(s,2) / 2;
+good_center = center(good, :);
+good_size = rf_size(good, :);
 
-        xe = center(s,1) + semi_x * cos(theta);
-        ye = center(s,2) + semi_y * sin(theta);
-        ze = depth(s) * ones(size(theta));
+for i = 1:nDepth
+    take = depth_group == i;
+    n_sites_per_depth(i) = sum(take);
+    raw(i, 1:2) = median(good_center(take, :), 1);
+    raw(i, 3:4) = median(good_size(take, :), 1);
+    model(i, 1:2) = raw(i, 1:2);
+    model(i, 3:4) = median(log(good_size(take, :)), 1);
+end
 
-        this_color = value_to_colormap(r2(s), color_limits, cmap);
-        plot3(ax, xe, ye, ze, '-', 'Color', this_color, 'LineWidth', 1.1);
+[model_robust_z, robust_center, robust_scale] = ...
+    robust_standardize_columns(model);
+
+features.depth_um = unique_depth(:);
+features.raw = raw;
+features.model = model;
+features.model_robust_z = model_robust_z;
+features.n_sites_per_depth = n_sites_per_depth;
+features.robust_center = robust_center;
+features.robust_scale = robust_scale;
+end
+
+
+function [Z, centers, scales] = robust_standardize_columns(X)
+centers = median(X, 1);
+scales = 1.4826 * median(abs(X - centers), 1);
+
+for j = 1:size(X, 2)
+    if ~isfinite(scales(j)) || scales(j) <= eps(max(1, abs(centers(j))))
+        fallback = std(X(:, j), 0, 1);
+        if ~isfinite(fallback) || fallback <= eps(max(1, abs(centers(j))))
+            fallback = 1;
+        end
+        scales(j) = fallback;
+    end
+end
+
+Z = (X - centers) ./ scales;
+end
+
+
+function boundaries = estimate_area_boundaries_dp(features, depth_min, ...
+        depth_max, n_regions, min_region_depth_um, min_points, ...
+        center_weight, size_weight)
+% Find the globally minimum-cost exact K-segment piecewise-linear model.
+
+d = features.depth_um(:);
+Z = features.model_robust_z;
+nDepth = numel(d);
+depth_span = depth_max - depth_min;
+
+if depth_span + boundary_tolerance(depth_min, depth_max) < ...
+        n_regions * min_region_depth_um
+    error(['Cannot divide the probe into %d regions: the available site ' ...
+        'depth span is %.10g um, but at least %.10g um is required by ' ...
+        'min_region_depth_um.'], ...
+        n_regions, depth_span, n_regions * min_region_depth_um);
+end
+
+required_depths = n_regions * min_points;
+if nDepth < required_depths
+    error(['Cannot divide the probe into %d regions: at least %d eligible ' ...
+        'unique depths are required, but only %d pass RF_R2_threshold ' ...
+        'with finite center and size fits.'], ...
+        n_regions, required_depths, nDepth);
+end
+
+[center_cost, size_cost] = precompute_linear_segment_costs(d, Z);
+segment_cost = center_weight * center_cost + size_weight * size_cost;
+
+dp = inf(n_regions, nDepth);
+previous_end = zeros(n_regions, nDepth);
+
+% First segment. For K>1 its endpoint must leave a boundary and enough
+% eligible depths for all remaining segments.
+max_first_end = nDepth - (n_regions - 1) * min_points;
+for j = min_points:max_first_end
+    edge_j = boundary_after_depth_index(d, j, depth_max);
+    if edge_j - depth_min + boundary_tolerance(depth_min, depth_max) >= ...
+            min_region_depth_um
+        dp(1, j) = segment_cost(1, j);
+    end
+end
+
+for s = 2:n_regions
+    min_end = s * min_points;
+    if s < n_regions
+        max_end = nDepth - (n_regions - s) * min_points;
+    else
+        max_end = nDepth;
+        min_end = nDepth;
     end
 
-    scatter3(ax, center(good,1), center(good,2), depth(good), ...
-        20, r2(good), 'filled', 'MarkerEdgeColor', [0.15 0.15 0.15]);
+    for j = min_end:max_end
+        edge_j = boundary_after_depth_index(d, j, depth_max);
+        h_min = (s - 1) * min_points;
+        h_max = j - min_points;
 
-    colormap(ax, cmap);
-    caxis(ax, color_limits);
-    cb = colorbar(ax);
-    cb.Label.String = 'Gaussian fit R^2';
+        for h = h_min:h_max
+            if ~isfinite(dp(s-1, h))
+                continue;
+            end
 
-    xlabel(ax, 'RF x');
-    ylabel(ax, 'RF y');
-    zlabel(ax, 'Depth from probe tip (um)');
-    title(ax, sprintf('Recording-site 95%% RF ellipses, R^2 >= %.3g (n=%d)', ...
-        r2_threshold, sum(good)));
-    grid(ax, 'on');
-    box(ax, 'on');
-    axis(ax, 'tight');
-    set_rf_depth_aspect(ax);
-    view(ax, 42, 25);
+            edge_h = boundary_after_depth_index(d, h, depth_max);
+            if edge_j - edge_h + boundary_tolerance(depth_min, depth_max) < ...
+                    min_region_depth_um
+                continue;
+            end
+
+            candidate = dp(s-1, h) + segment_cost(h+1, j);
+            if candidate < dp(s, j)
+                dp(s, j) = candidate;
+                previous_end(s, j) = h;
+            end
+        end
+    end
+end
+
+if ~isfinite(dp(n_regions, nDepth))
+    error(['No exact %d-region boundary solution satisfies both ' ...
+        'min_region_depth_um=%.10g and ' ...
+        'min_valid_depths_per_region=%d for the eligible depth distribution.'], ...
+        n_regions, min_region_depth_um, min_points);
+end
+
+segment_end = zeros(1, n_regions);
+segment_end(n_regions) = nDepth;
+for s = n_regions:-1:2
+    segment_end(s-1) = previous_end(s, segment_end(s));
+end
+
+boundary_after_idx = segment_end(1:end-1);
+boundaries = (d(boundary_after_idx) + d(boundary_after_idx + 1)) ./ 2;
+boundaries = boundaries(:)';
+end
+
+
+function [center_cost, size_cost] = precompute_linear_segment_costs(depth, Z)
+% Fast O(N^2) interval costs for four independent linear regressions.
+
+n = numel(depth);
+x_scale = max(max(depth) - min(depth), 1);
+x = (depth - mean(depth)) ./ x_scale;
+
+cx = [0; cumsum(x)];
+cx2 = [0; cumsum(x.^2)];
+cy = [zeros(1, size(Z,2)); cumsum(Z, 1)];
+cy2 = [zeros(1, size(Z,2)); cumsum(Z.^2, 1)];
+cxy = [zeros(1, size(Z,2)); cumsum(x .* Z, 1)];
+
+center_cost = inf(n, n);
+size_cost = inf(n, n);
+
+for i = 1:n
+    for j = i:n
+        m = j - i + 1;
+        sum_x = cx(j+1) - cx(i);
+        sum_x2 = cx2(j+1) - cx2(i);
+        sum_y = cy(j+1,:) - cy(i,:);
+        sum_y2 = cy2(j+1,:) - cy2(i,:);
+        sum_xy = cxy(j+1,:) - cxy(i,:);
+
+        sxx = sum_x2 - sum_x^2 / m;
+        syy = max(0, sum_y2 - sum_y.^2 / m);
+        if sxx > eps(max(1, sum_x2))
+            sxy = sum_xy - sum_x .* sum_y / m;
+            sse = max(0, syy - (sxy.^2) ./ sxx);
+        else
+            sse = syy;
+        end
+
+        center_cost(i,j) = mean(sse(1:2));
+        size_cost(i,j) = mean(sse(3:4));
+    end
+end
+end
+
+
+function edge = boundary_after_depth_index(depth, idx, depth_max)
+if idx < numel(depth)
+    edge = (depth(idx) + depth(idx+1)) / 2;
+else
+    edge = depth_max;
+end
+end
+
+
+function tol = boundary_tolerance(depth_min, depth_max)
+tol = 100 * eps(max(1, max(abs([depth_min, depth_max]))));
+end
+
+
+function value = prompt_positive_integer(prompt_text)
+while true
+    try
+        value = input(prompt_text);
+    catch ME
+        fprintf('Invalid input: %s\n', ME.message);
+        continue;
+    end
+
+    if isnumeric(value) && isscalar(value) && isfinite(value) && ...
+            value >= 1 && value == round(value)
+        value = double(value);
+        return;
+    end
+    fprintf('Please enter one positive integer, for example 1, 2, or 3.\n');
+end
+end
+
+
+function choice = prompt_menu_choice(prompt_text, allowed)
+while true
+    try
+        choice = input(prompt_text);
+    catch ME
+        fprintf('Invalid input: %s\n', ME.message);
+        continue;
+    end
+
+    if isnumeric(choice) && isscalar(choice) && isfinite(choice) && ...
+            any(choice == allowed)
+        choice = double(choice);
+        return;
+    end
+    fprintf('Please enter one of: %s\n', mat2str(allowed));
+end
+end
+
+
+function boundaries = prompt_manual_boundaries(n_regions, depth_min, ...
+        depth_max, min_region_depth_um)
+nBoundary = n_regions - 1;
+
+while true
+    fprintf(['Enter exactly %d boundary depths in um, ordered from small ' ...
+        'to large depth.\n'], nBoundary);
+    fprintf('Example format: [800 1500]\n');
+
+    try
+        candidate = input('Manual boundaries (um): ');
+    catch ME
+        fprintf('Invalid input: %s\n', ME.message);
+        continue;
+    end
+
+    [ok, message] = validate_manual_boundaries( ...
+        candidate, nBoundary, depth_min, depth_max, min_region_depth_um);
+    if ok
+        boundaries = double(candidate(:)');
+        return;
+    end
+    fprintf('Boundary input rejected: %s\n', message);
+end
+end
+
+
+function [ok, message] = validate_manual_boundaries(candidate, nBoundary, ...
+        depth_min, depth_max, min_region_depth_um)
+ok = false;
+message = '';
+
+if ~isnumeric(candidate) || numel(candidate) ~= nBoundary || ...
+        any(~isfinite(candidate(:)))
+    message = sprintf('enter exactly %d finite numeric values.', nBoundary);
+    return;
+end
+
+candidate = double(candidate(:)');
+if any(diff(candidate) <= 0)
+    message = 'boundaries must be strictly increasing.';
+    return;
+end
+if candidate(1) <= depth_min || candidate(end) >= depth_max
+    message = sprintf('all boundaries must lie strictly between %.10g and %.10g um.', ...
+        depth_min, depth_max);
+    return;
+end
+
+widths = diff([depth_min, candidate, depth_max]);
+if any(widths + boundary_tolerance(depth_min, depth_max) < min_region_depth_um)
+    message = sprintf(['every resulting region must be at least %.10g um ' ...
+        'wide; proposed widths are %s um.'], ...
+        min_region_depth_um, mat2str(widths, 10));
+    return;
+end
+
+ok = true;
+end
+
+
+function names = make_placeholder_region_names(n_regions)
+names = cell(n_regions, 1);
+for k = 1:n_regions
+    names{k} = sprintf('Region %d', k);
+end
+end
+
+
+function ranges = make_region_depth_ranges(depth_min, depth_max, boundaries)
+edges = [depth_min, boundaries(:)', depth_max];
+ranges = [edges(1:end-1)', edges(2:end)'];
+end
+
+
+function names = prompt_region_names(region_ranges)
+n_regions = size(region_ranges, 1);
+names = cell(n_regions, 1);
+
+fprintf('\nAssign region names from SMALL depth (probe tip) to LARGE depth.\n');
+fprintf('The text NA is allowed as an ordinary region name.\n');
+
+for k = 1:n_regions
+    while true
+        prompt_text = sprintf( ...
+            'Region %d (%.10g to %.10g um), enter name: ', ...
+            k, region_ranges(k,1), region_ranges(k,2));
+        value = strtrim(input(prompt_text, 's'));
+        if ~isempty(value)
+            names{k} = value;
+            break;
+        end
+        fprintf('Region name cannot be empty. Enter NA if appropriate.\n');
+    end
+end
+end
+
+
+function [area_id, area_name] = assign_sites_to_regions( ...
+        site_depth, boundaries, region_names)
+nSite = numel(site_depth);
+n_regions = numel(region_names);
+area_id = nan(nSite, 1);
+area_name = repmat({''}, nSite, 1);
+
+for s = 1:nSite
+    if ~isfinite(site_depth(s))
+        continue;
+    end
+
+    % A site exactly on a boundary belongs to the larger-depth region.
+    this_id = 1 + sum(site_depth(s) >= boundaries(:));
+    this_id = min(max(this_id, 1), n_regions);
+    area_id(s) = this_id;
+    area_name{s} = region_names{this_id};
+end
+end
+
+
+function evidence = compute_boundary_evidence(features, boundaries, ...
+        depth_min, depth_max, center_weight, size_weight)
+% Describe each final boundary. Split-gain scores are reductions in linear
+% SSE when the two adjacent regions are fitted separately rather than jointly.
+
+nBoundary = numel(boundaries);
+template = struct( ...
+    'boundary_um', NaN, ...
+    'left_region_index', NaN, ...
+    'right_region_index', NaN, ...
+    'left_depth_range_um', [NaN NaN], ...
+    'right_depth_range_um', [NaN NaN], ...
+    'n_valid_depths_left', 0, ...
+    'n_valid_depths_right', 0, ...
+    'feature_names', {features.feature_names}, ...
+    'left_median', nan(1,4), ...
+    'right_median', nan(1,4), ...
+    'median_change_right_minus_left', nan(1,4), ...
+    'left_slope_per_um', nan(1,4), ...
+    'right_slope_per_um', nan(1,4), ...
+    'slope_change_right_minus_left', nan(1,4), ...
+    'center_split_gain_unweighted', NaN, ...
+    'size_split_gain_unweighted', NaN, ...
+    'center_weighted_support', NaN, ...
+    'size_weighted_support', NaN, ...
+    'combined_support', NaN);
+evidence = repmat(template, nBoundary, 1);
+
+if nBoundary == 0
+    return;
+end
+
+edges = [depth_min, boundaries(:)', depth_max];
+d = features.depth_um(:);
+raw = features.raw;
+Z = features.model_robust_z;
+
+for b = 1:nBoundary
+    boundary = boundaries(b);
+    left = d >= edges(b) & d < boundary;
+    right = d >= boundary & d <= edges(b+2);
+
+    evidence(b).boundary_um = boundary;
+    evidence(b).left_region_index = b;
+    evidence(b).right_region_index = b + 1;
+    evidence(b).left_depth_range_um = [edges(b), boundary];
+    evidence(b).right_depth_range_um = [boundary, edges(b+2)];
+    evidence(b).n_valid_depths_left = sum(left);
+    evidence(b).n_valid_depths_right = sum(right);
+
+    if any(left)
+        evidence(b).left_median = median(raw(left,:), 1);
+        evidence(b).left_slope_per_um = fit_feature_slopes(d(left), raw(left,:));
+    end
+    if any(right)
+        evidence(b).right_median = median(raw(right,:), 1);
+        evidence(b).right_slope_per_um = fit_feature_slopes(d(right), raw(right,:));
+    end
+
+    evidence(b).median_change_right_minus_left = ...
+        evidence(b).right_median - evidence(b).left_median;
+    evidence(b).slope_change_right_minus_left = ...
+        evidence(b).right_slope_per_um - evidence(b).left_slope_per_um;
+
+    if any(left) && any(right)
+        separate_sse = linear_feature_sse(d(left), Z(left,:)) + ...
+            linear_feature_sse(d(right), Z(right,:));
+        combined = left | right;
+        combined_sse = linear_feature_sse(d(combined), Z(combined,:));
+        split_gain = max(0, combined_sse - separate_sse);
+
+        center_gain = mean(split_gain(1:2));
+        size_gain = mean(split_gain(3:4));
+        evidence(b).center_split_gain_unweighted = center_gain;
+        evidence(b).size_split_gain_unweighted = size_gain;
+        evidence(b).center_weighted_support = center_weight * center_gain;
+        evidence(b).size_weighted_support = size_weight * size_gain;
+        evidence(b).combined_support = ...
+            evidence(b).center_weighted_support + ...
+            evidence(b).size_weighted_support;
+    end
+end
+end
+
+
+function slopes = fit_feature_slopes(depth, values)
+slopes = nan(1, size(values,2));
+if numel(depth) < 2 || max(depth) <= min(depth)
+    return;
+end
+
+x = depth(:) - mean(depth);
+denom = sum(x.^2);
+if denom <= 0
+    return;
+end
+
+slopes = (x' * (values - mean(values,1))) ./ denom;
+end
+
+
+function sse = linear_feature_sse(depth, values)
+if isempty(depth)
+    sse = nan(1, size(values,2));
+    return;
+end
+
+if numel(depth) == 1 || max(depth) <= min(depth)
+    residual = values - mean(values, 1);
+else
+    x = depth(:) - mean(depth);
+    X = [ones(numel(depth),1), x];
+    residual = values - X * (X \ values);
+end
+sse = sum(residual.^2, 1);
+end
+
+
+function fig = plot_site_rf_area_depth_3d(site_rf, r2_threshold, ...
+        boundaries, region_names, figure_title)
+% One visible figure with center-only and ellipse panels. During step A,
+% boundaries and names are empty. During steps B-D, both panels show the same
+% depth-region marks and boundary planes.
+
+r2 = double(site_rf.fit.rsquare(:));
+center = double(site_rf.fit.center);
+rf_size = double(site_rf.fit.size);
+depth = double(site_rf.site_depth_um(:));
+
+center_good = isfinite(r2) & r2 >= r2_threshold & ...
+    all(isfinite(center), 2) & isfinite(depth);
+ellipse_good = center_good & all(isfinite(rf_size), 2) & all(rf_size > 0, 2);
+
+color_values = r2(center_good | ellipse_good);
+if isempty(color_values)
+    color_limits = [r2_threshold, r2_threshold + 1];
+else
+    color_limits = get_color_limits(color_values);
+end
+cmap = parula(256);
+
+fig = figure('Visible', 'on', 'Color', 'w', ...
+    'Position', [40 80 1500 760], 'Name', figure_title, ...
+    'NumberTitle', 'off');
+layout = tiledlayout(fig, 1, 2, 'TileSpacing', 'compact', ...
+    'Padding', 'compact');
+
+ax1 = nexttile(layout, 1);
+plot_center_panel(ax1, center, depth, r2, center_good, ...
+    r2_threshold, cmap, color_limits);
+decorate_area_depth_ranges(ax1, depth, boundaries, region_names);
+
+ax2 = nexttile(layout, 2);
+plot_ellipse_panel(ax2, center, rf_size, depth, r2, ellipse_good, ...
+    r2_threshold, cmap, color_limits);
+decorate_area_depth_ranges(ax2, depth, boundaries, region_names);
+
+title(layout, figure_title, 'Interpreter', 'none', 'FontWeight', 'bold');
+end
+
+
+function plot_center_panel(ax, center, depth, r2, good, ...
+        r2_threshold, cmap, color_limits)
+if ~any(good)
+    plot_empty_rf_3d_axes(ax, r2_threshold, 'center');
+    return;
+end
+
+scatter3(ax, center(good,1), center(good,2), depth(good), ...
+    42, r2(good), 'filled', 'MarkerEdgeColor', [0.15 0.15 0.15]);
+colormap(ax, cmap);
+caxis(ax, color_limits);
+cb = colorbar(ax);
+cb.Label.String = 'Gaussian fit R^2';
+xlabel(ax, 'RF x center');
+ylabel(ax, 'RF y center');
+zlabel(ax, 'Depth from probe tip (um)');
+title(ax, sprintf('RF centers, R^2 >= %.3g (n=%d)', ...
+    r2_threshold, sum(good)));
+grid(ax, 'on');
+box(ax, 'on');
+axis(ax, 'tight');
+view(ax, 42, 25);
+end
+
+
+function plot_ellipse_panel(ax, center, rf_size, depth, r2, good, ...
+        r2_threshold, cmap, color_limits)
+if ~any(good)
+    plot_empty_rf_3d_axes(ax, r2_threshold, 'center/size');
+    return;
+end
+
+hold(ax, 'on');
+theta = linspace(0, 2*pi, 121);
+good_idx = find(good);
+
+for ii = 1:numel(good_idx)
+    s = good_idx(ii);
+    xe = center(s,1) + rf_size(s,1) / 2 * cos(theta);
+    ye = center(s,2) + rf_size(s,2) / 2 * sin(theta);
+    ze = depth(s) * ones(size(theta));
+    this_color = value_to_colormap(r2(s), color_limits, cmap);
+    plot3(ax, xe, ye, ze, '-', 'Color', this_color, 'LineWidth', 1.1);
+end
+
+scatter3(ax, center(good,1), center(good,2), depth(good), ...
+    20, r2(good), 'filled', 'MarkerEdgeColor', [0.15 0.15 0.15]);
+colormap(ax, cmap);
+caxis(ax, color_limits);
+cb = colorbar(ax);
+cb.Label.String = 'Gaussian fit R^2';
+xlabel(ax, 'RF x');
+ylabel(ax, 'RF y');
+zlabel(ax, 'Depth from probe tip (um)');
+title(ax, sprintf('95%% RF ellipses, R^2 >= %.3g (n=%d)', ...
+    r2_threshold, sum(good)));
+grid(ax, 'on');
+box(ax, 'on');
+axis(ax, 'tight');
+view(ax, 42, 25);
+hold(ax, 'off');
+end
+
+
+function decorate_area_depth_ranges(ax, all_depth, boundaries, region_names)
+finite_depth = all_depth(isfinite(all_depth));
+if isempty(finite_depth) || strcmp(ax.Visible, 'off')
+    return;
+end
+
+depth_min = min(finite_depth);
+depth_max = max(finite_depth);
+if depth_max > depth_min
+    zlim(ax, [depth_min depth_max]);
+else
+    zlim(ax, [depth_min-1 depth_max+1]);
+end
+
+ensure_nonzero_xy_limits(ax);
+set_rf_depth_aspect(ax);
+
+if isempty(region_names)
+    return;
+end
+
+xl = xlim(ax);
+yl = ylim(ax);
+edges = [depth_min, boundaries(:)', depth_max];
+n_regions = numel(region_names);
+area_colors = lines(max(n_regions, 1));
+
+hold_state = ishold(ax);
+hold(ax, 'on');
+
+for k = 1:n_regions
+    z0 = edges(k);
+    z1 = edges(k+1);
+    color = area_colors(k,:);
+
+    plot3(ax, [xl(2) xl(2)], [yl(2) yl(2)], [z0 z1], '-', ...
+        'Color', color, 'LineWidth', 7);
+    text(ax, xl(2), yl(2), (z0+z1)/2, ...
+        sprintf('  %s\n  %.4g-%.4g um', region_names{k}, z0, z1), ...
+        'Color', color, 'FontWeight', 'bold', 'FontSize', 9, ...
+        'VerticalAlignment', 'middle', 'Interpreter', 'none');
+end
+
+for b = 1:numel(boundaries)
+    z = boundaries(b);
+    plane_color = 0.5 * (area_colors(b,:) + area_colors(b+1,:));
+    X = [xl(1) xl(2); xl(1) xl(2)];
+    Y = [yl(1) yl(1); yl(2) yl(2)];
+    Z = z * ones(2,2);
+    surf(ax, X, Y, Z, 'FaceColor', plane_color, 'FaceAlpha', 0.13, ...
+        'EdgeColor', [0.15 0.15 0.15], 'LineStyle', '--');
+    text(ax, xl(1), yl(1), z, sprintf('  boundary %d = %.6g um', b, z), ...
+        'Color', [0.1 0.1 0.1], 'FontWeight', 'bold', ...
+        'VerticalAlignment', 'bottom');
+end
+
+if ~hold_state
     hold(ax, 'off');
 end
-
-print(fig, png_file, '-dpng', '-r300');
-set(fig, 'Visible', 'on');
-savefig(fig, fig_file);
-close(fig);
-
 end
 
 
-function plot_empty_rf_3d_axes(ax, r2_threshold)
+function ensure_nonzero_xy_limits(ax)
+xl = xlim(ax);
+yl = ylim(ax);
+
+if diff(xl) <= 0 || ~all(isfinite(xl))
+    xl = [-1 1];
+elseif diff(xl) < eps(max(1, max(abs(xl))))
+    xl = xl + [-1 1];
+end
+if diff(yl) <= 0 || ~all(isfinite(yl))
+    yl = [-1 1];
+elseif diff(yl) < eps(max(1, max(abs(yl))))
+    yl = yl + [-1 1];
+end
+
+xlim(ax, xl);
+ylim(ax, yl);
+end
+
+
+function plot_empty_rf_3d_axes(ax, r2_threshold, required_fit)
 axis(ax, 'off');
 text(ax, 0.5, 0.5, 0.5, ...
-    sprintf('No finite recording-site RF fits pass R^2 >= %.3g', r2_threshold), ...
+    sprintf(['No finite recording-site %s fits pass R^2 >= %.3g'], ...
+    required_fit, r2_threshold), ...
     'Units', 'normalized', ...
     'HorizontalAlignment', 'center', ...
     'VerticalAlignment', 'middle', ...
     'FontSize', 12);
+end
+
+
+function out = choose_text(condition, true_text, false_text)
+if condition
+    out = true_text;
+else
+    out = false_text;
+end
 end
 
 
