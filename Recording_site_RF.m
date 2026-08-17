@@ -90,13 +90,13 @@ runind      = 1;
 probes      = [0,1];
 expo_folder = 'I:\expo_data';
 
-% RF run to analyze. The complete block order is read from stiminfo.mat.
-rf_stim_tag = '[RFG_coarse2dg_99_4_150isi]';
-
+bad_expoind = 3;
 % First retained stimTag block after the one omitted/bad Expo recording.
 % Example: a bad Expo occurred between retained blocks 2 and 3 -> set 3.
 % Leave empty only when no Expo block was omitted from stimTag.
-bad_expoind = 3;
+
+% RF run to analyze. The complete block order is read from stiminfo.mat.
+rf_stim_tag = '[RFG_coarse2dg_99_4_150isi]';
 
 % Old Area-seg threshold-event settings.
 threshold_factor = -4;
