@@ -27,6 +27,11 @@
 % 8. Ask the user to name the regions and enter one RGB color per region from
 %    small to large depth. Assign every finite-depth site to one region and
 %    save names, colors, and segmentation evidence.
+% 	 Suggested palette for up to four groups:
+% 	 blue   = [0.0000 0.4470 0.7410]   (original group/probe color 1)
+% 	 orange = [0.8500 0.3250 0.0980]   (original group/probe color 2)
+% 	 green  = [0.4660 0.6740 0.1880]
+% 	 purple = [0.4940 0.1840 0.5560]
 % 9. Save site_rf_results.mat, an all-site depth-sorted 2-D RF map with
 %    region-colored borders/legend, and one two-panel 3-D area figure
 %    (centers and 95% RF ellipses) as PNG and FIG.
