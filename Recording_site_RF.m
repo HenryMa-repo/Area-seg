@@ -24,10 +24,12 @@
 % 7. Ask the user how many continuous depth regions are expected. Estimate
 %    exactly that many regions with multivariable piecewise-linear fitting,
 %    then interactively accept, adjust, or restore the program boundaries.
-% 8. Ask the user to name the regions from small to large depth, assign every
-%    finite-depth site to one region, and save the segmentation evidence.
-% 9. Save site_rf_results.mat, an all-site depth-sorted 2-D RF map, and one
-%    two-panel 3-D area figure (centers and 95% RF ellipses) as PNG and FIG.
+% 8. Ask the user to name the regions and enter one RGB color per region from
+%    small to large depth. Assign every finite-depth site to one region and
+%    save names, colors, and segmentation evidence.
+% 9. Save site_rf_results.mat, an all-site depth-sorted 2-D RF map with
+%    region-colored borders/legend, and one two-panel 3-D area figure
+%    (centers and 95% RF ellipses) as PNG and FIG.
 %
 % Main output fields
 % ------------------
@@ -49,7 +51,9 @@
 % site_rf.fit.params             [amp, x0, y0, sx, sy, offset]
 % site_rf.site_area_id           numeric area index; small to large depth
 % site_rf.site_area_name         area name for every finite-depth site
+% site_rf.site_area_color_rgb    site x 3 assigned region RGB color
 % site_rf.area_segmentation      final boundaries, ranges, names, evidence
+%   .region_colors_rgb           region x 3 RGB; small to large depth
 % site_rf.plot.depth_desc_order
 % site_rf.plot.RF_R2_threshold
 %
@@ -108,6 +112,12 @@ min_valid_depths_per_region = 3;
 % center weight equally; log(X size)/log(Y size) share the size weight equally.
 boundary_center_weight = 1;
 boundary_size_weight = 1;
+
+% Fixed color for every depth-boundary plane in the two-panel 3-D figure.
+% This is the average of the former first blue/orange region colors. It is
+% deliberately independent of the user-entered region colors. FaceAlpha
+% remains 0.13, so the displayed plane stays very pale on a white background.
+boundary_plane_color = [0.4250 0.3860 0.4195];
 
 % TPrime settings. The executable is needed only when a mapped-marker output
 % has not already been generated for a probe.
@@ -200,6 +210,8 @@ if ~isscalar(boundary_center_weight) || ...
     error(['Boundary weights must be finite nonnegative scalars and at ' ...
         'least one weight must be positive.']);
 end
+
+validate_rgb_triplet(boundary_plane_color, 'boundary_plane_color');
 
 
 %% ----------------------- Load shared NIDQ markers -----------------------
@@ -519,11 +531,13 @@ for ip = 1:numel(probes)
         interactively_segment_site_rf_areas( ...
         site_rf, RF_R2_threshold, min_region_depth_um, ...
         min_valid_depths_per_region, boundary_center_weight, ...
-        boundary_size_weight);
+        boundary_size_weight, boundary_plane_color);
 
     site_rf.area_segmentation = area_segmentation;
     site_rf.site_area_id = site_area_id;
     site_rf.site_area_name = site_area_name;
+    site_rf.site_area_color_rgb = assign_site_region_colors( ...
+        site_area_id, area_segmentation.region_colors_rgb);
 
     save(out_mat, 'site_rf');
     plot_rf_map_depth_desc(site_rf, out_map_png);
@@ -1729,7 +1743,8 @@ end
 
 
 function plot_rf_map_depth_desc(site_rf, png_file)
-% Adapted directly from RF_analysis.m's depth-sorted RF mosaic.
+% Depth-sorted all-site RF mosaic. Every tile has the color of its assigned
+% depth region; all sites are included regardless of RF R2.
 
 RFmap = site_rf.rfs.map;
 site_depth_um = site_rf.site_depth_um(:);
@@ -1739,21 +1754,52 @@ nSite = numel(site_rf.site_ids);
 if size(RFmap, 1) ~= nSite
     error('size(site_rf.rfs.map,1) does not match numel(site_rf.site_ids).');
 end
+required = {'probe_idx', 'site_area_id', 'area_segmentation'};
+for k = 1:numel(required)
+    if ~isfield(site_rf, required{k})
+        error('site_rf.%s is required for the colored all-site RF map.', ...
+            required{k});
+    end
+end
+if ~isstruct(site_rf.area_segmentation) || ...
+        ~isfield(site_rf.area_segmentation, 'region_names') || ...
+        ~isfield(site_rf.area_segmentation, 'region_colors_rgb')
+    error(['site_rf.area_segmentation must contain region_names and ' ...
+        'region_colors_rgb.']);
+end
+
+site_area_id = double(site_rf.site_area_id(:));
+region_names = site_rf.area_segmentation.region_names(:);
+region_colors_rgb = double( ...
+    site_rf.area_segmentation.region_colors_rgb);
+n_regions = numel(region_names);
+
+if numel(site_area_id) ~= nSite || n_regions < 1 || ...
+        any(~isfinite(site_area_id)) || ...
+        any(site_area_id ~= round(site_area_id)) || ...
+        any(site_area_id < 1) || any(site_area_id > n_regions)
+    error('Every site must have one valid region ID before plotting.');
+end
+validate_region_colors(region_colors_rgb, n_regions, ...
+    'site_rf.area_segmentation.region_colors_rgb');
 
 % Larger depth is placed first. Within one depth, larger 0-based site ID is
 % placed first so the smaller/start-side site ID appears later, toward tip 0.
 order = get_depth_desc_order(site_depth_um, site_ids);
 
 tile_scale = 5;
-gap_pix = 1;
-margin_pix = 6;
+border_pix = 3;
+gap_pix = 2;
+margin_pix = 8;
 
 nCols = ceil(sqrt(nSite * 1.25));
 nRows = ceil(nSite / nCols);
 
 [~, nY, nX] = size(RFmap);
-tile_h = nY * tile_scale;
-tile_w = nX * tile_scale;
+inner_h = nY * tile_scale;
+inner_w = nX * tile_scale;
+tile_h = inner_h + 2 * border_pix;
+tile_w = inner_w + 2 * border_pix;
 
 img_h = 2 * margin_pix + nRows * tile_h + (nRows - 1) * gap_pix;
 img_w = 2 * margin_pix + nCols * tile_w + (nCols - 1) * gap_pix;
@@ -1769,17 +1815,76 @@ for ii = 1:nSite
     y0 = margin_pix + (row - 1) * (tile_h + gap_pix) + 1;
     x0 = margin_pix + (col - 1) * (tile_w + gap_pix) + 1;
 
-    yidx = y0:(y0 + tile_h - 1);
-    xidx = x0:(x0 + tile_w - 1);
+    y_outer = y0:(y0 + tile_h - 1);
+    x_outer = x0:(x0 + tile_w - 1);
+
+    region_id = site_area_id(s);
+    border_color = reshape(region_colors_rgb(region_id,:), [1 1 3]);
+    mosaic_rgb(y_outer, x_outer, :) = repmat( ...
+        border_color, [numel(y_outer), numel(x_outer), 1]);
+
+    y_inner = (y0 + border_pix):(y0 + border_pix + inner_h - 1);
+    x_inner = (x0 + border_pix):(x0 + border_pix + inner_w - 1);
 
     Z = squeeze(RFmap(s, :, :));
     Z = flipud(Z);
 
     tile_rgb = rf_tile_to_rgb(Z, cmap, tile_scale);
-    mosaic_rgb(yidx, xidx, :) = tile_rgb;
+    mosaic_rgb(y_inner, x_inner, :) = tile_rgb;
 end
 
-imwrite(mosaic_rgb, png_file);
+figure_title = sprintf('All sites | probe %d | n = %d', ...
+    site_rf.probe_idx, nSite);
+fig = figure('Visible', 'off', 'Color', 'w', ...
+    'Position', [80 80 1100 850], 'Name', figure_title, ...
+    'NumberTitle', 'off');
+ax = axes('Parent', fig, 'Position', [0.04 0.12 0.92 0.80]);
+image(ax, mosaic_rgb);
+axis(ax, 'image');
+axis(ax, 'off');
+title(ax, figure_title, 'Interpreter', 'none', 'FontWeight', 'bold');
+hold(ax, 'on');
+
+legend_handles = gobjects(n_regions, 1);
+legend_labels = cell(n_regions, 1);
+for k = 1:n_regions
+    legend_handles(k) = plot(ax, NaN, NaN, 's', ...
+        'MarkerSize', 10, 'LineStyle', 'none', ...
+        'MarkerFaceColor', 'none', ...
+        'MarkerEdgeColor', region_colors_rgb(k,:), ...
+        'LineWidth', 2.5);
+    n_region_sites = sum(site_area_id == k);
+    legend_labels{k} = sprintf('%s = %d sites', ...
+        region_names{k}, n_region_sites);
+end
+legend(ax, legend_handles, legend_labels, ...
+    'Location', 'southoutside', 'Orientation', 'horizontal', ...
+    'Interpreter', 'none', 'Box', 'off');
+hold(ax, 'off');
+
+try
+    save_figure_png_local(fig, png_file, 200);
+catch ME
+    close(fig);
+    rethrow(ME);
+end
+close(fig);
+end
+
+
+function save_figure_png_local(fig, png_file, dpi)
+drawnow;
+try
+    if exist('exportgraphics', 'file') == 2
+        exportgraphics(fig, png_file, ...
+            'Resolution', dpi, 'BackgroundColor', 'white');
+    else
+        set(fig, 'PaperPositionMode', 'auto');
+        print(fig, png_file, '-dpng', sprintf('-r%d', dpi));
+    end
+catch
+    saveas(fig, png_file);
+end
 end
 
 
@@ -1877,9 +1982,10 @@ end
 function [area_segmentation, site_area_id, site_area_name, final_fig] = ...
         interactively_segment_site_rf_areas(site_rf, r2_threshold, ...
         min_region_depth_um, min_valid_depths_per_region, ...
-        center_weight, size_weight)
+        center_weight, size_weight, boundary_plane_color)
 % Display the two RF views first, then obtain K and interactively confirm
-% exactly K continuous depth regions. Only the final boundaries are returned.
+% exactly K continuous depth regions. Return the final boundaries together
+% with the user-entered region names and RGB colors.
 
 all_depth = double(site_rf.site_depth_um(:));
 finite_depth = all_depth(isfinite(all_depth));
@@ -1895,7 +2001,8 @@ preview_title = sprintf([ ...
     'Probe %d: inspect RF pattern, then enter number of regions in Command Window'], ...
     site_rf.probe_idx);
 current_fig = plot_site_rf_area_depth_3d( ...
-    site_rf, r2_threshold, [], {}, preview_title);
+    site_rf, r2_threshold, [], {}, zeros(0,3), ...
+    boundary_plane_color, preview_title);
 drawnow;
 
 fprintf('\n============================================================\n');
@@ -1922,6 +2029,7 @@ else
     final_boundaries = automatic_boundaries;
     boundary_is_program_defined = true;
     placeholder_names = make_placeholder_region_names(n_regions);
+    placeholder_colors = lines(n_regions);
 
     if isgraphics(current_fig)
         close(current_fig);
@@ -1935,6 +2043,7 @@ else
 
         current_fig = plot_site_rf_area_depth_3d( ...
             site_rf, r2_threshold, final_boundaries, placeholder_names, ...
+            placeholder_colors, boundary_plane_color, ...
             sprintf('Probe %d: proposed depth-region boundaries', site_rf.probe_idx));
         drawnow;
 
@@ -1960,6 +2069,7 @@ else
             end
             current_fig = plot_site_rf_area_depth_3d( ...
                 site_rf, r2_threshold, final_boundaries, placeholder_names, ...
+                placeholder_colors, boundary_plane_color, ...
                 sprintf('Probe %d: restored program boundaries', site_rf.probe_idx));
             drawnow;
             break;
@@ -1969,7 +2079,8 @@ end
 
 region_depth_ranges_um = make_region_depth_ranges( ...
     depth_min, depth_max, final_boundaries);
-region_names = prompt_region_names(region_depth_ranges_um);
+[region_names, region_colors_rgb] = ...
+    prompt_region_names_and_colors(region_depth_ranges_um);
 
 [site_area_id, site_area_name] = assign_sites_to_regions( ...
     all_depth, final_boundaries, region_names);
@@ -1984,6 +2095,7 @@ area_segmentation.boundaries_um = final_boundaries(:)';
 area_segmentation.boundary_is_program_defined = ...
     logical(boundary_is_program_defined);
 area_segmentation.region_names = region_names(:);
+area_segmentation.region_colors_rgb = region_colors_rgb;
 area_segmentation.region_depth_ranges_um = region_depth_ranges_um;
 area_segmentation.site_assignment_rule = ...
     '[lower, upper), final region includes maximum; boundary site goes deeper';
@@ -1997,6 +2109,7 @@ area_segmentation.parameters.min_valid_depths_per_region = ...
     min_valid_depths_per_region;
 area_segmentation.parameters.boundary_center_weight = center_weight;
 area_segmentation.parameters.boundary_size_weight = size_weight;
+area_segmentation.parameters.boundary_plane_color = boundary_plane_color;
 area_segmentation.parameters.boundary_model = ...
     'piecewise linear robust-z [x center, y center, log x size, log y size]';
 area_segmentation.parameters.same_depth_summary = 'median';
@@ -2007,6 +2120,7 @@ end
 
 final_fig = plot_site_rf_area_depth_3d( ...
     site_rf, r2_threshold, final_boundaries, region_names, ...
+    region_colors_rgb, boundary_plane_color, ...
     sprintf('Probe %d: final named depth regions', site_rf.probe_idx));
 drawnow;
 
@@ -2015,6 +2129,9 @@ for k = 1:n_regions
     fprintf('  Region %d: %.10g to %.10g um -> %s (%d sites)\n', ...
         k, region_depth_ranges_um(k,1), region_depth_ranges_um(k,2), ...
         region_names{k}, area_segmentation.n_sites_by_region(k));
+    fprintf('             RGB = [%g %g %g]\n', ...
+        region_colors_rgb(k,1), region_colors_rgb(k,2), ...
+        region_colors_rgb(k,3));
 end
 fprintf('Final boundaries were %s.\n', ...
     choose_text(boundary_is_program_defined, ...
@@ -2365,12 +2482,15 @@ ranges = [edges(1:end-1)', edges(2:end)'];
 end
 
 
-function names = prompt_region_names(region_ranges)
+function [names, colors_rgb] = prompt_region_names_and_colors(region_ranges)
 n_regions = size(region_ranges, 1);
 names = cell(n_regions, 1);
+colors_rgb = nan(n_regions, 3);
 
-fprintf('\nAssign region names from SMALL depth (probe tip) to LARGE depth.\n');
+fprintf(['\nAssign region names and RGB colors from SMALL depth ' ...
+    '(probe tip) to LARGE depth.\n']);
 fprintf('The text NA is allowed as an ordinary region name.\n');
+fprintf('Enter each color as [R G B], with every value between 0 and 1.\n');
 
 for k = 1:n_regions
     while true
@@ -2384,6 +2504,63 @@ for k = 1:n_regions
         end
         fprintf('Region name cannot be empty. Enter NA if appropriate.\n');
     end
+
+    while true
+        prompt_text = sprintf( ...
+            'Region %d (%s), enter RGB [R G B]: ', k, names{k});
+        raw_color = strtrim(input(prompt_text, 's'));
+        candidate = str2num(raw_color); %#ok<ST2NM>
+        try
+            validate_rgb_triplet(candidate, ...
+                sprintf('RGB color for region %d (%s)', k, names{k}));
+            colors_rgb(k,:) = double(candidate(:)');
+            break;
+        catch ME
+            fprintf('%s\n', ME.message);
+        end
+    end
+end
+end
+
+
+function validate_rgb_triplet(rgb, source_name)
+if ~isnumeric(rgb) || numel(rgb) ~= 3 || ...
+        any(~isfinite(double(rgb(:)))) || ...
+        any(double(rgb(:)) < 0) || any(double(rgb(:)) > 1)
+    error('%s must be a finite numeric [R G B] vector in [0,1].', ...
+        source_name);
+end
+end
+
+
+function validate_region_colors(colors_rgb, n_regions, source_name)
+if ~isnumeric(colors_rgb) || ...
+        ~isequal(size(colors_rgb), [n_regions, 3]) || ...
+        any(~isfinite(double(colors_rgb(:)))) || ...
+        any(double(colors_rgb(:)) < 0) || any(double(colors_rgb(:)) > 1)
+    error('%s must be an n_regions-by-3 finite RGB matrix in [0,1].', ...
+        source_name);
+end
+end
+
+
+function site_colors_rgb = assign_site_region_colors( ...
+        site_area_id, region_colors_rgb)
+site_area_id = double(site_area_id(:));
+n_regions = size(region_colors_rgb, 1);
+validate_region_colors(region_colors_rgb, n_regions, ...
+    'area_segmentation.region_colors_rgb');
+
+site_colors_rgb = nan(numel(site_area_id), 3);
+assigned = isfinite(site_area_id);
+if any(site_area_id(assigned) ~= round(site_area_id(assigned))) || ...
+        any(site_area_id(assigned) < 1) || ...
+        any(site_area_id(assigned) > n_regions)
+    error('site_area_id contains an invalid assigned region index.');
+end
+if any(assigned)
+    site_colors_rgb(assigned,:) = ...
+        region_colors_rgb(site_area_id(assigned),:);
 end
 end
 
@@ -2528,10 +2705,18 @@ end
 
 
 function fig = plot_site_rf_area_depth_3d(site_rf, r2_threshold, ...
-        boundaries, region_names, figure_title)
+        boundaries, region_names, region_colors_rgb, ...
+        boundary_plane_color, figure_title)
 % One visible figure with center-only and ellipse panels. During step A,
 % boundaries and names are empty. During steps B-D, both panels show the same
 % depth-region marks and boundary planes.
+
+n_regions = numel(region_names);
+validate_region_colors(region_colors_rgb, n_regions, 'region_colors_rgb');
+validate_rgb_triplet(boundary_plane_color, 'boundary_plane_color');
+if n_regions > 0 && numel(boundaries) ~= n_regions - 1
+    error('Number of boundaries must equal number of regions minus one.');
+end
 
 r2 = double(site_rf.fit.rsquare(:));
 center = double(site_rf.fit.center);
@@ -2559,12 +2744,14 @@ layout = tiledlayout(fig, 1, 2, 'TileSpacing', 'compact', ...
 ax1 = nexttile(layout, 1);
 plot_center_panel(ax1, center, depth, r2, center_good, ...
     r2_threshold, cmap, color_limits);
-decorate_area_depth_ranges(ax1, depth, boundaries, region_names);
+decorate_area_depth_ranges(ax1, depth, boundaries, region_names, ...
+    region_colors_rgb, boundary_plane_color);
 
 ax2 = nexttile(layout, 2);
 plot_ellipse_panel(ax2, center, rf_size, depth, r2, ellipse_good, ...
     r2_threshold, cmap, color_limits);
-decorate_area_depth_ranges(ax2, depth, boundaries, region_names);
+decorate_area_depth_ranges(ax2, depth, boundaries, region_names, ...
+    region_colors_rgb, boundary_plane_color);
 
 title(layout, figure_title, 'Interpreter', 'none', 'FontWeight', 'bold');
 end
@@ -2634,7 +2821,8 @@ hold(ax, 'off');
 end
 
 
-function decorate_area_depth_ranges(ax, all_depth, boundaries, region_names)
+function decorate_area_depth_ranges(ax, all_depth, boundaries, region_names, ...
+        region_colors_rgb, boundary_plane_color)
 finite_depth = all_depth(isfinite(all_depth));
 if isempty(finite_depth) || strcmp(ax.Visible, 'off')
     return;
@@ -2659,7 +2847,8 @@ xl = xlim(ax);
 yl = ylim(ax);
 edges = [depth_min, boundaries(:)', depth_max];
 n_regions = numel(region_names);
-area_colors = lines(max(n_regions, 1));
+validate_region_colors(region_colors_rgb, n_regions, 'region_colors_rgb');
+validate_rgb_triplet(boundary_plane_color, 'boundary_plane_color');
 
 hold_state = ishold(ax);
 hold(ax, 'on');
@@ -2667,7 +2856,7 @@ hold(ax, 'on');
 for k = 1:n_regions
     z0 = edges(k);
     z1 = edges(k+1);
-    color = area_colors(k,:);
+    color = region_colors_rgb(k,:);
 
     plot3(ax, [xl(2) xl(2)], [yl(2) yl(2)], [z0 z1], '-', ...
         'Color', color, 'LineWidth', 7);
@@ -2679,7 +2868,7 @@ end
 
 for b = 1:numel(boundaries)
     z = boundaries(b);
-    plane_color = 0.5 * (area_colors(b,:) + area_colors(b+1,:));
+    plane_color = boundary_plane_color;
     X = [xl(1) xl(2); xl(1) xl(2)];
     Y = [yl(1) yl(1); yl(2) yl(2)];
     Z = z * ones(2,2);
